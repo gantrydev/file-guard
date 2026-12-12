@@ -32,7 +32,7 @@ pub trait RuleRepository: Send + Sync {
     fn insert(&self, entry: &RuleEntry) -> anyhow::Result<Option<StoredRule>>;
     fn insert_many(&self, entries: &[RuleEntry]) -> anyhow::Result<Vec<StoredRule>>;
     fn replace(&self, id: i64, entry: &RuleEntry) -> anyhow::Result<()>;
-    fn remove(&self, id: i64) -> anyhow::Result<()>;
+    fn remove(&self, ids: &[i64]) -> anyhow::Result<()>;
 }
 
 impl RuleStore {
@@ -129,13 +129,15 @@ impl RuleStore {
         Ok(())
     }
 
-    pub fn remove(&self, id: i64) -> anyhow::Result<()> {
+    pub fn remove(&self, ids: &[i64]) -> anyhow::Result<()> {
         let mut connection = self.connection.lock().unwrap();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed =
-            transaction.execute("DELETE FROM learned_rules WHERE id = ?1", params![id])?;
-        if changed != 1 {
-            anyhow::bail!("learned rule {id} does not exist");
+        for id in ids {
+            let changed =
+                transaction.execute("DELETE FROM learned_rules WHERE id = ?1", params![id])?;
+            if changed != 1 {
+                anyhow::bail!("learned rule {id} does not exist");
+            }
         }
         transaction.commit()?;
         Ok(())
@@ -204,8 +206,8 @@ impl RuleRepository for RuleStore {
         RuleStore::replace(self, id, entry)
     }
 
-    fn remove(&self, id: i64) -> anyhow::Result<()> {
-        RuleStore::remove(self, id)
+    fn remove(&self, ids: &[i64]) -> anyhow::Result<()> {
+        RuleStore::remove(self, ids)
     }
 }
 
@@ -278,14 +280,17 @@ impl RuleRepository for MemoryRuleStore {
         Ok(())
     }
 
-    fn remove(&self, id: i64) -> anyhow::Result<()> {
+    fn remove(&self, ids: &[i64]) -> anyhow::Result<()> {
         let mut state = self.state.lock().unwrap();
-        let index = state
-            .rules
-            .iter()
-            .position(|stored| stored.id == id)
-            .ok_or_else(|| anyhow::anyhow!("learned rule {id} does not exist"))?;
-        state.rules.remove(index);
+        let mut rules = state.rules.clone();
+        for id in ids {
+            let index = rules
+                .iter()
+                .position(|stored| stored.id == *id)
+                .ok_or_else(|| anyhow::anyhow!("learned rule {id} does not exist"))?;
+            rules.remove(index);
+        }
+        state.rules = rules;
         Ok(())
     }
 }
@@ -425,7 +430,9 @@ mod tests {
 
         store.replace(stored.id, &rule("two")).unwrap();
         assert_eq!(store.list().unwrap()[0].entry, rule("two"));
-        store.remove(stored.id).unwrap();
+        assert!(store.remove(&[stored.id, stored.id + 1]).is_err());
+        assert_eq!(store.list().unwrap()[0].entry, rule("two"));
+        store.remove(&[stored.id]).unwrap();
         assert!(store.list().unwrap().is_empty());
         drop(store);
         drop(lease);

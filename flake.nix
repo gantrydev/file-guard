@@ -51,7 +51,7 @@
         default = pkgs.mkShell {
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ pkgs.fuse3 ];
-          packages = with pkgs; [ actionlint cargo cargo-deny rustc clippy pinact rustfmt rust-analyzer semgrep zizmor ];
+          packages = with pkgs; [ actionlint cargo cargo-deny rustc clippy pinact python3 rustfmt rust-analyzer semgrep zizmor ];
         };
       });
 
@@ -103,6 +103,13 @@
                 bus and runtime dir (`/run/user/<uid>`) so GUI prompts reach
                 their display. The default suits a typical single-user desktop.
               '';
+            };
+
+            watch = mkOption {
+              type = types.listOf types.str;
+              default = [ ];
+              example = [ "~/.aws/credentials" "~/.claude/.credentials.json" ];
+              description = "Files to protect with deny-by-default settings. Use this or configFile.";
             };
 
             configFile = mkOption {
@@ -171,6 +178,14 @@
           };
 
           config = mkIf cfg.enable {
+            services.file-guard.configFile = mkIf (cfg.watch != [ ]) (
+              (pkgs.formats.toml { }).generate "file-guard.toml" (
+                (builtins.fromTOML (builtins.readFile ./packaging/config.toml)) // {
+                  watch = map (path: { inherit path; }) cfg.watch;
+                }
+              )
+            );
+
             # Put the CLI on the system PATH so the guarded user can run
             # `file-guard status|log|rules …` against the running daemon.
             environment.systemPackages = [ cfg.package ];

@@ -12,6 +12,7 @@ mod process;
 mod prompt;
 mod rule_store;
 mod secure_file;
+mod setup;
 mod store;
 #[cfg(test)]
 mod testing;

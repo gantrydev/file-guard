@@ -48,26 +48,26 @@ const ITEMS: &[GuiItem] = &[
     },
     GuiItem {
         key: "allow-session",
-        label: "Allow this session",
-        zenity_label: "Allow this _session",
+        label: "Allow this process",
+        zenity_label: "Allow thi_s process",
         choice: UserChoice::AllowSession,
     },
     GuiItem {
         key: "allow-always",
-        label: "Always allow this binary",
-        zenity_label: "Al_ways allow this binary",
+        label: "Always allow",
+        zenity_label: "Al_ways allow",
         choice: UserChoice::AllowAlways,
     },
     GuiItem {
         key: "deny-always",
-        label: "Always deny this binary",
-        zenity_label: "Alwa_ys deny this binary",
+        label: "Always deny",
+        zenity_label: "Alwa_ys deny",
         choice: UserChoice::DenyAlways,
     },
 ];
 
 const TITLE: &str = "file-guard: credential access";
-const SHORTCUTS: &str = "Alt+D: Deny once · Alt+A: Allow once · Alt+S: Allow this session\nAlt+W: Always allow · Alt+Y: Always deny";
+const SHORTCUTS: &str = "Alt+D: Deny once · Alt+A: Allow once · Alt+S: Allow this process\nAlt+W: Always allow · Alt+Y: Always deny";
 const MAX_STDOUT_BYTES: usize = 16 * 1024;
 const BACKSTOP_GRACE: Duration = Duration::from_secs(2);
 
@@ -313,7 +313,7 @@ mod tests {
     fn zenity_extra_button_is_a_choice_despite_nonzero_status() {
         let result = interpret_zenity(Ok(DialogOutcome::Completed(
             ExitStatus::from_raw(1 << 8),
-            b"Allow this _session\n".to_vec(),
+            b"Allow thi_s process\n".to_vec(),
         )));
 
         assert!(matches!(

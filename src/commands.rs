@@ -1,9 +1,10 @@
-use crate::cli::{Command, RuleAction, RulesAction};
+use crate::cli::{Command, RemovalOptions, RuleAction, RulesAction};
 use crate::control_api::{ControlCommand, ControlPayload};
-use crate::policy::engine::{ManagedRule, RulePinUpdate};
+use crate::policy::engine::{ManagedRule, RemovalReason, RulePinUpdate, RuleSelection};
 
 pub(super) async fn execute(command: Command) -> anyhow::Result<()> {
     match command {
+        Command::Setup { files, apply } => crate::setup::run(&files, apply)?,
         Command::Start => {
             let database_path = crate::rule_store::rule_store_path()?;
             let rule_lease = std::sync::Arc::new(
@@ -45,6 +46,13 @@ pub(super) async fn execute(command: Command) -> anyhow::Result<()> {
             crate::control::tail_log(&config, lines, follow)?;
         }
         Command::Rules { action } => match action {
+            Some(RulesAction::Stale) => review_rules(RuleSelection::Stale, None).await?,
+            Some(RulesAction::Prune(options)) => {
+                review_rules(RuleSelection::Stale, Some(options)).await?
+            }
+            Some(RulesAction::Reset(options)) => {
+                review_rules(RuleSelection::AllLearned, Some(options)).await?
+            }
             None => {
                 for (index, rule) in list_managed_rules().await?.iter().enumerate() {
                     print_rule(index, rule);
@@ -255,6 +263,64 @@ pub(super) async fn execute(command: Command) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn review_rules(
+    selection: RuleSelection,
+    options: Option<RemovalOptions>,
+) -> anyhow::Result<()> {
+    use std::io::{IsTerminal, Write};
+    let payload = crate::control_api::dispatch(ControlCommand::ReviewRules { selection }).await?;
+    let ControlPayload::Review(review) = payload else {
+        anyhow::bail!("control server returned an invalid review response");
+    };
+    for item in &review {
+        let reason = match item.reason {
+            RemovalReason::Unwatched => "unwatched file",
+            RemovalReason::MissingBinary => "missing binary",
+            RemovalReason::MissingScript => "missing script",
+            RemovalReason::Reset => "reset",
+        };
+        print!("[{reason}] ");
+        print_rule(item.index, &item.rule);
+    }
+    let count = review.len();
+    let denies = review
+        .iter()
+        .filter(|item| item.rule.entry.action == crate::config::RuleAction::Deny)
+        .count();
+    println!("{count} learned rule(s) selected, including {denies} deny rule(s)");
+    let Some(options) = options else {
+        return Ok(());
+    };
+    if options.dry_run || count == 0 {
+        return Ok(());
+    }
+    if !options.yes {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            anyhow::bail!(
+                "use --dry-run to review, then --yes to confirm removal without a terminal"
+            );
+        }
+        eprint!("Remove the selected rules? Type yes to confirm: ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "yes" {
+            println!("No rules removed.");
+            return Ok(());
+        }
+    }
+    let payload = crate::control_api::dispatch(ControlCommand::RemoveReviewed {
+        selection,
+        expected: review,
+    })
+    .await?;
+    let ControlPayload::RemovedCount(removed) = payload else {
+        anyhow::bail!("control server returned an invalid removal response");
+    };
+    println!("Removed {removed} learned rule(s).");
+    Ok(())
+}
+
 async fn list_managed_rules() -> anyhow::Result<Vec<ManagedRule>> {
     let payload = crate::control_api::dispatch(ControlCommand::ListRules).await?;
     let ControlPayload::Rules(rules) = payload else {
@@ -291,13 +357,18 @@ fn print_rule(index: usize, rule: &ManagedRule) {
     } else {
         "config"
     };
+    let script = entry
+        .script
+        .as_deref()
+        .map(|path| format!(" {path}"))
+        .unwrap_or_default();
     println!(
-        "{index:>3}  {action:>5} {access:<6} {binary}  →  {file}{pinned} [{source}]",
+        "{index:>3}  {action:>5} {access:<10} {binary}{script}  →  {file}{pinned} [{source}]",
         action = match entry.action {
             crate::config::RuleAction::Allow => "allow",
             crate::config::RuleAction::Deny => "deny",
         },
-        access = entry.access.verb(),
+        access = entry.access.label(),
         binary = entry.binary,
         file = entry.file,
     );

@@ -105,6 +105,31 @@ workflow change do not have these attestations.
 
 ## Setup
 
+For a fresh desktop install, open a terminal in the guarded user's session.
+Choose existing credential files and close any tools using them. Preview the
+watch list, then apply the same list with sudo.
+
+```sh
+file-guard setup ~/.aws/credentials ~/.claude/.credentials.json
+sudo --preserve-env=DISPLAY,WAYLAND_DISPLAY,XAUTHORITY file-guard setup --apply ~/.aws/credentials ~/.claude/.credentials.json
+```
+
+The preview reads only file metadata. Both the files and their immediate
+parent directories must belong to the guarded user. Setup rejects links,
+missing files, duplicate watches and oversized files. It creates no allow
+rules. Check that every selected path shows as mounted.
+
+`--apply` requires systemd, FUSE and Zenity or KDialog. It sets the guarded
+user in `/etc/default/file-guard`, writes the watch list to
+`/etc/file-guard/config.toml` and records the display settings in root-only
+`/etc/file-guard/agent.env`. It refuses customized files. The agent socket
+and daemon start before setup enables them at boot. If a step fails, check
+the reported unit and the saved files before proceeding. A failed start can
+leave configuration on disk. Changes to display settings after login may
+require updating `agent.env` and restarting the agent service.
+
+## Manual setup
+
 Replace `alice` with the user whose credentials are guarded.
 
 1. Tell the daemon which user it guards:

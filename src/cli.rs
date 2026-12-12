@@ -27,6 +27,15 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Preview a watch list for existing files, or apply it to a fresh Debian installation
+    Setup {
+        /// Configure and start the Debian services as root for the invoking sudo user
+        #[arg(long)]
+        apply: bool,
+        /// Credential paths to protect, without granting any application access
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Start the daemon (runs in the foreground; let systemd supervise it)
     Start,
     /// Run the user-session prompt agent. Renders access prompts (GUI/terminal)
@@ -69,6 +78,12 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum RulesAction {
+    /// Show learned rules for unwatched files or missing binaries and scripts
+    Stale,
+    /// Review and remove stale learned rules, including denies
+    Prune(RemovalOptions),
+    /// Review and remove all learned rules, including denies
+    Reset(RemovalOptions),
     /// Add a persistent rule. The binary is pinned by its current sha256 so a
     /// later change re-prompts (pass --no-pin to match on path alone).
     Add {
@@ -81,8 +96,14 @@ pub enum RulesAction {
         /// Allow or deny
         #[arg(long, value_enum)]
         action: RuleAction,
-        /// Direction the rule covers
-        #[arg(long, value_enum, default_value_t = Access::Any)]
+        /// Direction covered (default: read for allow, any for deny)
+        #[arg(
+            long,
+            value_enum,
+            default_value_t,
+            hide_default_value = true,
+            default_value_if("action", "deny", "any")
+        )]
         access: Access,
         /// Don't pin the binary's hash (match on path only)
         #[arg(long)]
@@ -127,8 +148,57 @@ pub enum RulesAction {
     Import,
 }
 
+#[derive(clap::Args)]
+pub struct RemovalOptions {
+    /// Print the affected rules without removing them
+    #[arg(long, conflicts_with = "yes")]
+    pub dry_run: bool,
+    /// Confirm removal without an interactive prompt
+    #[arg(long)]
+    pub yes: bool,
+}
+
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum RuleAction {
     Allow,
     Deny,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_scope_defaults_and_explicit_overrides() {
+        for (action, flags, expected) in [
+            ("allow", &[][..], Access::Read),
+            ("deny", &[][..], Access::Any),
+            ("allow", &["--access", "any"], Access::Any),
+            ("deny", &["--access", "write"], Access::Write),
+        ] {
+            let cli = Cli::try_parse_from(
+                [
+                    "file-guard",
+                    "rules",
+                    "add",
+                    "--file",
+                    "/file",
+                    "--binary",
+                    "/tool",
+                    "--action",
+                    action,
+                ]
+                .into_iter()
+                .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            let Command::Rules {
+                action: Some(RulesAction::Add { access, .. }),
+            } = cli.command
+            else {
+                panic!("expected rules add")
+            };
+            assert_eq!(access, expected);
+        }
+    }
 }
