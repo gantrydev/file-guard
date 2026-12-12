@@ -8,8 +8,6 @@ pub enum Action {
     Deny,
 }
 
-/// Direction of a credential access. Concrete requests are always `Read` or
-/// `Write`; `Any` only ever appears on a stored rule, meaning it covers both.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
 )]
@@ -43,11 +41,11 @@ impl Access {
         }
     }
 
-    pub fn verb(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Access::Read => "read",
             Access::Write => "write",
-            Access::Any => "access",
+            Access::Any => "read/write",
         }
     }
 }

@@ -25,11 +25,12 @@ pub struct AccessLogEntry {
 impl std::fmt::Display for AccessLogEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let timestamp = if f.alternate() {
-            chrono::DateTime::parse_from_rfc3339(&self.timestamp)
+            self.timestamp
+                .parse::<jiff::Timestamp>()
                 .map(|timestamp| {
                     timestamp
-                        .with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S %:z")
+                        .to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M:%S %:z")
                         .to_string()
                 })
                 .unwrap_or_else(|_| self.timestamp.clone())
@@ -111,7 +112,10 @@ impl AccessLogger {
             Decision::AllowAlways | Decision::AllowSession | Decision::AllowOnce => "ALLOW",
             Decision::DenyAlways | Decision::DenyOnce => "DENY",
         };
-        let access_str = access.verb().to_uppercase();
+        let access_str = match access {
+            Access::Any => "ACCESS".to_owned(),
+            direction => direction.label().to_uppercase(),
+        };
 
         tracing::info!(
             "{decision_str} {access_str} {} ← {} (pid {}){extra}",
@@ -123,7 +127,9 @@ impl AccessLogger {
 
         if let Sink::File(path) = &self.sink {
             let entry = AccessLogEntry {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: jiff::Timestamp::now()
+                    .strftime("%Y-%m-%dT%H:%M:%S%.f+00:00")
+                    .to_string(),
                 decision: decision_str.to_string(),
                 access: access_str,
                 file: file.display().to_string(),
@@ -418,13 +424,42 @@ mod tests {
     }
 
     #[test]
+    fn audit_sink_preserves_utc_timestamps_and_combined_access() {
+        let dir = crate::testing::temp_dir("audit");
+        let path = dir.path().join("audit.log");
+        let logger = AccessLogger::new(path.to_str().unwrap()).unwrap();
+        let process = ProcessInfo {
+            pid: 1,
+            start_time: 0,
+            binary_path: "/usr/bin/tool".into(),
+            binary_name: "tool".into(),
+            binary_sha256: String::new(),
+            script: None,
+            parent_chain: vec![],
+        };
+        logger.log(
+            &process,
+            Path::new("/credential"),
+            Access::Any,
+            &Decision::AllowOnce,
+            None,
+        );
+        let entries = read_recent(&path, 1);
+        assert_eq!(entries[0].access, "ACCESS");
+        assert!(entries[0].timestamp.ends_with("+00:00"));
+        entries[0].timestamp.parse::<jiff::Timestamp>().unwrap();
+    }
+
+    #[test]
     fn terminal_display_formats_local_time_without_changing_audit_data() {
         let mut entry = entry(1);
         entry.timestamp = "2026-10-23T08:05:18.570205685+00:00".into();
-        let timestamp = chrono::DateTime::parse_from_rfc3339(&entry.timestamp).unwrap();
-        let local = timestamp.with_timezone(&chrono::Local);
+        let timestamp = entry.timestamp.parse::<jiff::Timestamp>().unwrap();
+        let local = timestamp.to_zoned(jiff::tz::TimeZone::system());
 
-        assert!(format!("{entry:#}").contains(&local.format("%Y-%m-%d %H:%M:%S %:z").to_string()));
+        assert!(
+            format!("{entry:#}").contains(&local.strftime("%Y-%m-%d %H:%M:%S %:z").to_string())
+        );
         assert!(format!("{entry}").starts_with(&entry.timestamp));
         assert_eq!(
             serde_json::to_value(&entry).unwrap()["timestamp"],

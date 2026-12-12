@@ -9,7 +9,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 
 use crate::config::{RuleAction, RuleEntry};
-use crate::policy::engine::{ManagedRule, PolicyEngine, RuleManager, RulePinUpdate};
+use crate::policy::engine::{
+    ManagedRule, PolicyEngine, ReviewedRule, RuleManager, RulePinUpdate, RuleSelection,
+};
 use crate::policy::rule::Access;
 use crate::rule_store::{RuleLease, RuleStore};
 
@@ -37,6 +39,13 @@ impl ControlRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlCommand {
     ListRules,
+    ReviewRules {
+        selection: RuleSelection,
+    },
+    RemoveReviewed {
+        selection: RuleSelection,
+        expected: Vec<ReviewedRule>,
+    },
     AddRule {
         entry: RuleEntry,
     },
@@ -56,7 +65,7 @@ pub enum ControlCommand {
 
 impl ControlCommand {
     fn mutates(&self) -> bool {
-        !matches!(self, Self::ListRules)
+        !matches!(self, Self::ListRules | Self::ReviewRules { .. })
     }
 }
 
@@ -71,6 +80,8 @@ pub enum ControlResponse {
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ControlPayload {
     Rules(Vec<ManagedRule>),
+    Review(Vec<ReviewedRule>),
+    RemovedCount(usize),
     Added(bool),
     Imported(usize),
     Replaced,
@@ -344,6 +355,15 @@ fn encode_response(response: ControlResponse) -> anyhow::Result<Vec<u8>> {
 fn execute(rules: &RuleManager, command: ControlCommand) -> anyhow::Result<ControlPayload> {
     match command {
         ControlCommand::ListRules => Ok(ControlPayload::Rules(rules.managed_rules())),
+        ControlCommand::ReviewRules { selection } => {
+            rules.review(selection).map(ControlPayload::Review)
+        }
+        ControlCommand::RemoveReviewed {
+            selection,
+            expected,
+        } => rules
+            .remove_reviewed(selection, &expected)
+            .map(ControlPayload::RemovedCount),
         ControlCommand::AddRule { entry } => {
             rules.add_managed_rule(entry).map(ControlPayload::Added)
         }
@@ -503,6 +523,39 @@ mod tests {
             Ok(ControlPayload::Removed(_))
         ));
         assert!(policy.rules.managed_rules().is_empty());
+    }
+
+    #[tokio::test]
+    async fn guarded_user_can_review_but_cannot_reset_learned_rules() {
+        let policy = policy();
+        policy.rules.add_managed_rule(entry()).unwrap();
+        let request = async |command| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let uid = rustix::process::geteuid().as_raw();
+            let mut bytes = serde_json::to_vec(&ControlRequest::new(command)).unwrap();
+            bytes.push(b'\n');
+            client.write_all(&bytes).await.unwrap();
+            handle_connection(server, &policy, uid + 1, uid)
+                .await
+                .unwrap();
+            serde_json::from_slice::<ControlResponse>(
+                &read_message(client.into_split().0).await.unwrap(),
+            )
+            .unwrap()
+        };
+        let selection = RuleSelection::AllLearned;
+        let ControlResponse::Ok {
+            payload: ControlPayload::Review(expected),
+        } = request(ControlCommand::ReviewRules { selection }).await
+        else {
+            panic!("guarded user could not review rules");
+        };
+        assert_eq!(expected.len(), 1);
+        assert!(matches!(
+            request(ControlCommand::RemoveReviewed { selection, expected }).await,
+            ControlResponse::Error { message } if message.contains("require root")
+        ));
+        assert_eq!(policy.rules.managed_rules().len(), 1);
     }
 
     #[tokio::test]

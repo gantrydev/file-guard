@@ -156,7 +156,7 @@ fn published_config_path() -> Option<PathBuf> {
     None
 }
 
-fn read_operator_config(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_operator_config(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -196,7 +196,7 @@ fn read_operator_config(path: &Path) -> std::io::Result<String> {
     Ok(contents)
 }
 
-fn target_user() -> anyhow::Result<Option<nix::unistd::User>> {
+pub(crate) fn target_user() -> anyhow::Result<Option<nix::unistd::User>> {
     for variable in ["FILE_GUARD_USER", "SUDO_USER"] {
         if let Some(name) = std::env::var_os(variable) {
             return lookup_user(&name)?.map(Some).ok_or_else(|| {

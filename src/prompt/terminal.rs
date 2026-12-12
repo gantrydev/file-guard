@@ -15,7 +15,7 @@ pub async fn prompt(req: &AgentRequest) -> Option<UserChoice> {
     eprintln!("\n╔══════════════════════════════════════════════════════╗");
     eprintln!("║  file-guard: credential access request               ║");
     eprintln!("╠══════════════════════════════════════════════════════╣");
-    eprintln!("║  Action:  {}", req.access.verb().to_uppercase());
+    eprintln!("║  Permission: {}", req.access.label().to_uppercase());
     eprintln!(
         "║  Process: {} (pid {})",
         req.process.binary_name, req.process.pid
@@ -31,7 +31,7 @@ pub async fn prompt(req: &AgentRequest) -> Option<UserChoice> {
     eprintln!("╠══════════════════════════════════════════════════════╣");
     eprintln!("║  [1] Allow once                                      ║");
     eprintln!("║  [2] Allow always                                    ║");
-    eprintln!("║  [3] Allow this session                              ║");
+    eprintln!("║  [3] Allow this process                              ║");
     eprintln!("║  [4] Deny once                                       ║");
     eprintln!("║  [5] Deny always                                     ║");
     eprintln!("╚══════════════════════════════════════════════════════╝");

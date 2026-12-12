@@ -55,6 +55,12 @@ mutation. Edits send field patches, not stale whole-rule snapshots, and the
 owner applies each patch under the policy lock. Declarative entries have no
 learned ID and cannot be edited through the runtime API.
 
+For prune and reset, the owner selects learned rules and returns their
+indices, IDs, entries and reasons for review. It recomputes the selection on
+confirmation and checks the selected entries under the write lock. Path
+checks run outside the lock. A failed check aborts removal. The owner deletes
+the selected IDs in one SQLite transaction before updating active policy.
+
 The control socket is anchored in a trusted directory. Kernel peer credentials
 authorize reads for the daemon and guarded user, while mutations require the
 daemon uid. Frames have a fixed maximum size and timeout, and connection tasks
@@ -105,7 +111,7 @@ path, hash, and script path. Because Linux preserves process start time across
 `exec`, using PID and start time alone would let a replacement image inherit the
 previous image's grant.
 
-All matching rules are evaluated without insertion-order precedence. A matching
-deny wins over any matching allow; otherwise at least one matching allow is
-required. This prevents a learned allow from shadowing an administrator deny
-and makes duplicate source ordering irrelevant.
+Read and write permissions are evaluated separately. A matching deny for
+either requested direction blocks the open regardless of rule order.
+The prompt asks only for unresolved directions, and any process grant or
+learned decision covers only what the prompt showed.

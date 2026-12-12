@@ -22,6 +22,32 @@ processes **you've authorized** read *and write* them; everything else is denied
 > [Security model & limitations](#security-model--limitations) before relying on
 > it.
 
+## Try it with a disposable credential
+
+From a checkout on Linux with Nix, `/dev/fuse` and permission to mount FUSE
+files, run this as your regular user.
+
+```sh
+nix develop --command cargo test --locked credential_access_demo -- --ignored --nocapture
+```
+
+Three small Python scripts stand in for a cloud CLI, a coding agent and a
+dependency install hook. They use the same interpreter and open the same
+temporary FUSE file. Only the cloud CLI has a pinned read rule.
+
+```text
+ALLOW  read   cloud_cli.py
+DENY   write  cloud_cli.py
+DENY   read   coding_agent.py
+DENY   read   postinstall.py
+After changing the approved script
+DENY   read   cloud_cli.py
+```
+
+The demo checks actual file opens against an in-memory store. It uses no
+accounts, model calls, real credentials or system services. A dependency
+running inside an approved process shares that process's access.
+
 ## How it works
 
 For each watched file, file-guard commits a complete snapshot to a private
@@ -33,7 +59,7 @@ of the access (read vs write):
 |-------------------------|------------------------------------------|
 | Allowed (rule)          | serve / accept the real contents         |
 | Denied (rule)           | return `EACCES`                          |
-| Allowed (this session)  | serve / accept the real contents         |
+| Allowed (this process)  | serve / accept the real contents         |
 | Unknown                 | prompt you (or fall back to `default_action`) |
 
 A read-write FUSE file is mounted at the original path; the caller PID comes from
@@ -44,8 +70,8 @@ unchanged.
 
 ### Identity: pinned by content hash
 
-A transient grant ("allow once / this session") is bound to the **exact process
-instance** (pid + start time), so a recycled PID can't inherit it. A permanent
+"Allow once" covers one open. "Allow this process" is bound to the **exact
+process instance** and executable identity, so a recycled PID can't inherit it. A permanent
 "allow always" rule **pins the binary's sha256**; for an interpreter it also
 pins the **entry script's path and content hash**, so "python running gcloud"
 doesn't bless other scripts and an
@@ -66,8 +92,12 @@ unreachable, the daemon applies `default_action` (deny by default) - it never
 blocks. See [the agent socket note](#security-model--limitations) for why the
 socket is root-anchored.
 
+Each choice covers only the permission shown. A read approval leaves writes
+undecided. A read/write open gets one prompt for both permissions if both
+are missing. If read access is already granted, only write is up for review.
+
 With the Zenity prompt focused, use **Alt+D** to deny once, **Alt+A** to allow
-once, **Alt+S** to allow this session, **Alt+W** to always allow, or **Alt+Y**
+once, **Alt+S** to allow this process, **Alt+W** to always allow, or **Alt+Y**
 to always deny. These shortcuts activate the choice immediately. In kdialog,
 use the arrow keys to select an option and press **Enter** to confirm. Keyboard
 instructions are shown in both dialogs. In terminal mode, type the displayed
@@ -88,7 +118,7 @@ sudo apt install ./file-guard_*_"$(dpkg --print-architecture)".deb
 It installs the binary, a root `file-guard.service`, and a socket-activated
 `file-guard-agent@.service` whose listening socket is created by root (the
 hardened topology), and pulls in `fuse3`. Nothing is enabled until you configure
-it - see [2b](#2b-privileged-daemon-the-secure-deployment) and
+it. See the [quick start](#quick-start) and
 [`packaging/README.md`](packaging/README.md).
 
 ### Nix
@@ -113,7 +143,28 @@ Any Linux with `pkg-config` and `libfuse3` (Debian/Ubuntu: `fuse3`,
 
 ## Quick start
 
-### 1. Write a config
+### Debian or Ubuntu desktop
+
+On a fresh package installation, choose existing files you own. Close tools
+that use those files first. Run the preview from your graphical session.
+
+```sh
+file-guard setup ~/.aws/credentials
+sudo --preserve-env=DISPLAY,WAYLAND_DISPLAY,XAUTHORITY file-guard setup --apply ~/.aws/credentials
+```
+
+Pass multiple paths together to protect them in one setup. The preview
+checks metadata and prints TOML without reading file contents. Applying it
+configures your account and desktop, starts and enables the root-owned
+agent socket and daemon, and shows mount status. No application is
+preapproved. The daemon takes custody of these files, and stopping it
+leaves their contents in the private store by default.
+
+For existing installations, headless machines or custom settings, use the
+[manual setup](packaging/README.md#manual-setup). On NixOS use the
+[module](#nixos-module).
+
+### Manual configuration
 
 Start from [`config.example.toml`](config.example.toml), or compose per-tool
 blocks from [`configs/`](configs/):
@@ -123,7 +174,7 @@ blocks from [`configs/`](configs/):
   | sudo tee /etc/file-guard/config.toml
 ```
 
-### 2a. Development
+### Development
 
 ```sh
 sudo install -d -m 0700 /var/lib/file-guard-dev
@@ -136,10 +187,10 @@ sudo env \
 
 Storage v2 deliberately refuses to run the credential store as the guarded
 user. Development runs in the foreground as root with a separate root-owned
-store; unknown accesses can still prompt in the terminal. Use 2b for a managed
+store. Unknown accesses can still prompt in the terminal. Use systemd for a managed
 deployment.
 
-### 2b. Privileged daemon (the secure deployment)
+### Privileged daemon (the secure deployment)
 
 Run the daemon as **root** so the backing store at `/var/lib/file-guard` is
 root-owned and unreadable by the user the malware runs as. **Both the Debian
@@ -158,7 +209,9 @@ sudo systemctl edit file-guard-agent@alice.service                   # add DISPL
 sudo systemctl enable --now file-guard.service
 ```
 
-**NixOS.** Add the flake and enable the module:
+### NixOS module
+
+Add the flake and enable the module.
 
 ```nix
 # flake.nix
@@ -173,15 +226,16 @@ sudo systemctl enable --now file-guard.service
   services.file-guard = {
     enable = true;
     user = "alice";                              # whose ~ is guarded
-    configFile = "/etc/file-guard/config.toml";  # paths use ~ → alice's home
+    watch = [ "~/.aws/credentials" ];
   };
 }
 ```
 
 The module sets `programs.fuse.userAllowOther = true` so your tools can reach the
 root-owned mounts, and wires a **socket-activated prompt agent** that runs as
-`user`. For GUI prompts, point the agent at that user's session and switch the
-method:
+`user`. Choose either `watch` for a deny-by-default setup with no initial
+rules or `configFile` for full control. For a custom graphical session, set
+the display variables explicitly.
 
 ```nix
 services.file-guard = {
@@ -260,6 +314,7 @@ entry. Copy-truncate rotation is unsupported: a polling `log -f` cannot reliably
 detect truncation when the file regrows past its cursor between polls.
 
 ```
+file-guard setup [--apply] FILE...     # preview watches or configure a fresh Debian desktop
 file-guard start                       # run the daemon in the foreground
 file-guard agent [--method M] [--socket P]   # run the session prompt agent
 file-guard stop                        # SIGTERM the running daemon (unmounts cleanly)
@@ -270,6 +325,9 @@ file-guard rules                       # list rules (with indices)
 file-guard rules add --file F --binary B --action allow|deny [--access read|write|any] [--no-pin]
 file-guard rules edit <index> [--action A] [--access A] [--repin|--no-pin]
 file-guard rules remove <index>        # remove a learned rule at INDEX
+file-guard rules stale                 # show stale learned rules and why
+file-guard rules prune [--dry-run|--yes]
+file-guard rules reset [--dry-run|--yes]
 file-guard rules find [--file F] [--binary B] [--action A]
 file-guard rules export                # export declarative + learned rules as TOML
 file-guard rules import                # import learned rules as TOML from stdin
@@ -283,10 +341,32 @@ path, so it's both human-readable via `file-guard log` and machine-queryable
 and file to be root-controlled; it refuses symlinks, hard links, special files,
 and files writable by group or others.
 
+`rules add --action allow` now defaults to **read only**. Use `--access any`
+to allow both directions. CLI denies still default to both. TOML rules with
+no `access` field still default to read. Existing grants keep their scope.
+Review old `read/write` grants with `file-guard rules` and narrow a learned
+rule with `sudo file-guard rules edit INDEX --access read`.
+
 The list labels each rule as `config` or `learned`. Declarative config rules are
 read-only through the CLI; edit the config with administrator tooling. A root
 daemon accepts learned-rule mutations only from root, so use `sudo` for
-add/edit/remove/import in the packaged deployment.
+add/edit/remove/import/prune/reset in the packaged deployment.
+
+### Clean up learned rules
+
+`file-guard rules stale` and `file-guard rules prune --dry-run` show the same
+selection. A learned rule is stale if its file is no longer watched or its
+binary or script path is missing. A changed hash alone doesn't make a rule
+stale. Check for temporarily unmounted paths before pruning.
+
+Run `sudo file-guard rules prune` to remove that selection. To start over,
+preview **all** learned rules with `file-guard rules reset --dry-run`, then
+run `sudo file-guard rules reset`. Both commands include **deny** rules.
+Removing a deny can expose an existing allow. Config rules and process
+grants stay in effect.
+
+Type `yes` at the prompt to confirm. For unattended use, pass `--yes`.
+If the selection changes during confirmation, review it again.
 
 ## Security model & limitations
 

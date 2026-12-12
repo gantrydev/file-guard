@@ -152,6 +152,12 @@ fi
 cli_dir=/tmp/file-guard-cli-test
 rm -rf "$cli_dir"
 mkdir -p "$cli_dir"
+printf 'demo-only\n' >"$cli_dir/preview"
+preview=$(/usr/bin/file-guard setup "$cli_dir/preview")
+grep -Fq "$cli_dir/preview" <<<"$preview" || fail "setup omitted the requested watch"
+[[ "$preview" != *demo-only* && "$preview" != *'[[rule]]'* ]] || fail "unexpected setup content"
+grep -Fxq 'watch = []' /etc/file-guard/config.toml || fail "preview changed the installed config"
+pass "setup previews watches without enabling protection"
 cp /etc/file-guard/config.toml "$cli_dir/config.toml"
 FILE_GUARD_CONFIG="$cli_dir/config.toml" /usr/bin/file-guard rules add \
     --file /tmp/example-credential \
@@ -164,6 +170,18 @@ FILE_GUARD_CONFIG="$cli_dir/config.toml" /usr/bin/file-guard rules remove 0 >/de
 [[ -z "$(FILE_GUARD_CONFIG="$cli_dir/config.toml" /usr/bin/file-guard rules)" ]] || \
     fail "rules remove did not remove the rule"
 pass "rules add/remove CLI commands"
+
+/usr/bin/file-guard rules add --file /tmp/retired --binary /usr/bin/true --action allow
+stale=$(/usr/bin/file-guard rules stale)
+[[ "$stale" == *"unwatched file"* && "$stale" == *"allow read "* ]] || fail "incorrect stale rule"
+[[ "$(/usr/bin/file-guard rules prune --dry-run)" == "$stale" ]] || fail "prune preview differs"
+if /usr/bin/file-guard rules reset </dev/null; then
+    fail "reset accepted noninteractive input without --yes"
+fi
+[[ "$(/usr/bin/file-guard rules stale)" == "$stale" ]] || fail "review changed rules"
+/usr/bin/file-guard rules prune --yes
+[[ -z "$(/usr/bin/file-guard rules)" ]] || fail "offline prune left stale rules"
+pass "offline rule maintenance"
 
 store_dir="$cli_dir/store"
 secret="$cli_dir/secret"
@@ -202,6 +220,11 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 [[ -e /run/file-guard/daemon.pid ]] || fail "daemon did not publish its PID file"
+/usr/bin/file-guard rules add --file /tmp/retired --binary /usr/bin/true --action deny
+[[ "$(/usr/bin/file-guard rules reset --dry-run)" == *"deny read/write"* ]] || fail "reset preview omitted deny"
+/usr/bin/file-guard rules reset --yes
+[[ -z "$(/usr/bin/file-guard rules)" ]] || fail "live reset left rules"
+pass "live rule maintenance"
 kill -TERM "$daemon_pid"
 wait "$daemon_pid"
 daemon_pid=''

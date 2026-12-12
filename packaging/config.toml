@@ -4,7 +4,7 @@
 #   /usr/share/doc/file-guard/   and   https://github.com/gantrydev/file-guard
 #
 # This default guards NOTHING until you add [[watch]] blocks - installing the
-# package is therefore safe. Captured "allow always" rules are appended here.
+# package is therefore safe. Learned rules are stored in rules.sqlite.
 
 watch = []
 

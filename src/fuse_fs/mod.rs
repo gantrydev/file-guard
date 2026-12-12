@@ -64,6 +64,94 @@ mod integration_tests {
     }
 
     #[test]
+    #[ignore = "requires /dev/fuse and Python 3; CI runs this suite explicitly"]
+    fn credential_access_demo() {
+        use crate::process::integrity::hash_file;
+        use std::process::Command;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let directory = crate::testing::temp_dir("demo");
+        let tmp = directory.path();
+        let watched = tmp.join("credential");
+        let approved = tmp.join("cloud_cli.py");
+        let probe = r#"import errno, sys
+try:
+    with open(sys.argv[1], sys.argv[2]) as file:
+        if sys.argv[2] == 'r':
+            assert file.read() == 'demo-only'
+except PermissionError as error:
+    if error.errno != errno.EACCES:
+        raise
+    print('DENY')
+else:
+    print('ALLOW')
+"#;
+        for script in ["cloud_cli.py", "coding_agent.py", "postinstall.py"] {
+            std::fs::write(tmp.join(script), probe).unwrap();
+        }
+        let python = Command::new("python3")
+            .args([
+                "-I",
+                "-S",
+                "-c",
+                "import os; print(os.readlink('/proc/self/exe'))",
+            ])
+            .output()
+            .unwrap();
+        assert!(python.status.success());
+        let binary = String::from_utf8(python.stdout).unwrap();
+        let binary = binary.trim();
+        let config = Config {
+            settings: settings("deny"),
+            watch: vec![],
+            rule: vec![RuleEntry {
+                file: watched.to_str().unwrap().into(),
+                binary: binary.into(),
+                action: RuleAction::Allow,
+                access: Access::Read,
+                sha256: Some(hash_file(Path::new(binary)).unwrap()),
+                script: Some(approved.to_str().unwrap().into()),
+                script_sha256: Some(hash_file(&approved).unwrap()),
+            }],
+        };
+        let store = memory_store(&watched, b"demo-only");
+        let fs = CredentialFs::new(
+            watched.clone(),
+            store.clone(),
+            policy(&config),
+            Arc::new(AccessLogger::new("stdout").unwrap()),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let (mountpoint, _session) = mount(fs, tmp);
+        let check = |script: &str, mode: &str, expected: &str| {
+            let result = Command::new(binary)
+                .args(["-I", "-S"])
+                .arg(tmp.join(script))
+                .arg(&mountpoint)
+                .arg(mode)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+            let operation = if mode == "r" { "read" } else { "write" };
+            println!("{expected:5}  {operation:5}  {script}");
+        };
+        check("cloud_cli.py", "r", "ALLOW");
+        check("cloud_cli.py", "w", "DENY");
+        check("coding_agent.py", "r", "DENY");
+        check("postinstall.py", "r", "DENY");
+        std::fs::write(approved, format!("{probe}\n")).unwrap();
+        println!("After changing the approved script");
+        check("cloud_cli.py", "r", "DENY");
+        assert_eq!(store.contents(&watched), b"demo-only");
+    }
+
+    #[test]
     #[ignore = "requires /dev/fuse; CI runs this suite explicitly"]
     fn truncating_open_uses_one_allow_once_decision() {
         use crate::prompt::protocol::{

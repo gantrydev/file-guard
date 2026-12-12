@@ -18,6 +18,7 @@ After=file-guard-agent@%i.socket
 [Service]
 Type=exec
 User=%i
+EnvironmentFile=-/etc/file-guard/agent.env
 ExecStart=/usr/bin/file-guard agent --method gui
 Restart=on-failure
 RestartSec=2

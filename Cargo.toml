@@ -1,6 +1,6 @@
 [package]
 name = "file-guard"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 description = "Per-process credential access control daemon for Linux (FUSE)"
 license = "MIT"
@@ -58,7 +58,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Time
-chrono = { version = "0.4", features = ["serde"] }
+jiff = "0.2"
 
 # Path expansion
 dirs = "7.0"
@@ -68,7 +68,7 @@ anyhow = "1.0"
 thiserror = "2.0"
 
 # Log serialization
-serde_json = "1.0"
+serde_json = "1.0.157"
 
 # Platform FFI
 libc = "0.2"
@@ -88,7 +88,6 @@ hex = "0.4"
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = "0.18"
 # /proc filesystem reader (process info without whole-table scan)
-procfs = "0.18"
+procfs = { version = "0.18", default-features = false }
 
-[dev-dependencies]
 tempfile = "3.27"

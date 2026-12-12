@@ -25,6 +25,7 @@ pub struct PolicyEngine {
 pub struct RuleManager {
     rules: RwLock<Vec<ActiveRule>>,
     rule_store: Arc<dyn RuleRepository>,
+    watched: HashSet<PathBuf>,
 }
 
 struct ActiveRule {
@@ -37,6 +38,29 @@ struct ActiveRule {
 pub struct ManagedRule {
     pub entry: RuleEntry,
     pub learned_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleSelection {
+    Stale,
+    AllLearned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalReason {
+    Unwatched,
+    MissingBinary,
+    MissingScript,
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReviewedRule {
+    pub index: usize,
+    pub rule: ManagedRule,
+    pub reason: RemovalReason,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -102,7 +126,7 @@ impl PolicyEngine {
     ) -> Decision {
         let proc_id = ProcessId::from(process);
 
-        let mut all_pre_authorized = true;
+        let mut pending = None;
         for (needed, access) in [(needs_read, Access::Read), (needs_write, Access::Write)] {
             if !needed {
                 continue;
@@ -116,31 +140,22 @@ impl PolicyEngine {
                         .session
                         .is_session_allowed(&proc_id, watched_file, access)
                     {
-                        all_pre_authorized = false;
+                        pending = Some(match pending {
+                            None => access,
+                            Some(_) => Access::Any,
+                        });
                     }
                 }
             }
         }
 
-        // Every required direction was already granted (rule or session): no prompt.
-        if all_pre_authorized {
+        let Some(prompt_access) = pending else {
             return Decision::AllowAlways;
-        }
-
-        // Prompt once. The verb shown reflects what the open actually needs.
-        let prompt_access = match (needs_read, needs_write) {
-            (true, true) => Access::Any,
-            (_, true) => Access::Write,
-            _ => Access::Read,
         };
         self.prompt_and_apply(process, proc_id, watched_file, prompt_access)
             .await
     }
 
-    /// Prompt the user for an unresolved access and turn their choice into a
-    /// `Decision`, persisting a rule or session grant as chosen. A permanent or
-    /// session grant covers both directions (`Access::Any`) so a tool that both
-    /// reads and writes a file isn't re-prompted per direction.
     async fn prompt_and_apply(
         &self,
         process: &ProcessInfo,
@@ -161,7 +176,7 @@ impl PolicyEngine {
         match choice {
             UserChoice::AllowOnce => Decision::AllowOnce,
             UserChoice::AllowAlways => {
-                match self.persist_rule(process, watched_file, Access::Any, Action::Allow) {
+                match self.persist_rule(process, watched_file, prompt_access, Action::Allow) {
                     Ok(()) => Decision::AllowAlways,
                     Err(error) => {
                         tracing::warn!(
@@ -174,12 +189,12 @@ impl PolicyEngine {
             }
             UserChoice::AllowSession => {
                 self.session
-                    .grant_session(proc_id, watched_file.to_path_buf(), Access::Any);
+                    .grant_session(proc_id, watched_file.to_path_buf(), prompt_access);
                 Decision::AllowSession
             }
             UserChoice::DenyOnce => Decision::DenyOnce,
             UserChoice::DenyAlways => {
-                match self.persist_rule(process, watched_file, Access::Any, Action::Deny) {
+                match self.persist_rule(process, watched_file, prompt_access, Action::Deny) {
                     Ok(()) => Decision::DenyAlways,
                     Err(error) => {
                         tracing::warn!(
@@ -269,6 +284,10 @@ impl RuleManager {
         Ok(Self {
             rules: RwLock::new(rules),
             rule_store,
+            watched: config_runtime::watched_paths(config)?
+                .iter()
+                .map(|path| crate::secure_file::absolute_lexical(path))
+                .collect::<std::io::Result<_>>()?,
         })
     }
 
@@ -472,9 +491,81 @@ impl RuleManager {
             .iter()
             .position(|rule| rule.learned_id == Some(id))
             .ok_or_else(|| anyhow::anyhow!("learned rule {id} is not active"))?;
-        self.rule_store.remove(id)?;
+        self.rule_store.remove(&[id])?;
         Ok(rules.remove(index).entry)
     }
+
+    pub fn review(&self, selection: RuleSelection) -> anyhow::Result<Vec<ReviewedRule>> {
+        self.select_rules(selection, &self.managed_rules())
+    }
+
+    fn select_rules(
+        &self,
+        selection: RuleSelection,
+        snapshot: &[ManagedRule],
+    ) -> anyhow::Result<Vec<ReviewedRule>> {
+        let mut reviewed = Vec::new();
+        for (index, rule) in snapshot.iter().enumerate() {
+            if rule.learned_id.is_none() {
+                continue;
+            }
+            let entry = &rule.entry;
+            let reason = if selection == RuleSelection::AllLearned {
+                RemovalReason::Reset
+            } else if !self.watched.contains(Path::new(&entry.file)) {
+                RemovalReason::Unwatched
+            } else if missing(&entry.binary)? {
+                RemovalReason::MissingBinary
+            } else if let Some(script) = &entry.script
+                && missing(script)?
+            {
+                RemovalReason::MissingScript
+            } else {
+                continue;
+            };
+            reviewed.push(ReviewedRule {
+                index,
+                rule: rule.clone(),
+                reason,
+            });
+        }
+        Ok(reviewed)
+    }
+
+    pub fn remove_reviewed(
+        &self,
+        selection: RuleSelection,
+        expected: &[ReviewedRule],
+    ) -> anyhow::Result<usize> {
+        let snapshot = self.managed_rules();
+        if self.select_rules(selection, &snapshot)? != expected {
+            anyhow::bail!("rule selection changed; review it again");
+        }
+        let mut rules = self.rules.write().unwrap();
+        if rules.len() != snapshot.len()
+            || rules.iter().zip(snapshot).any(|(active, before)| {
+                active.learned_id != before.learned_id || active.entry != before.entry
+            })
+        {
+            anyhow::bail!("rule list changed; review it again");
+        }
+        let ids: Vec<_> = expected
+            .iter()
+            .filter_map(|item| item.rule.learned_id)
+            .collect();
+        self.rule_store.remove(&ids)?;
+        for item in expected.iter().rev() {
+            rules.remove(item.index);
+        }
+        Ok(ids.len())
+    }
+}
+
+fn missing(path: &str) -> anyhow::Result<bool> {
+    Path::new(path)
+        .try_exists()
+        .map(|exists| !exists)
+        .map_err(|error| anyhow::anyhow!("cannot check {path}: {error}"))
 }
 
 fn apply_rule_edit(
@@ -633,6 +724,108 @@ mod tests {
                 .unwrap_or_else(|_| "0".repeat(64)),
             script: None,
             parent_chain: vec![],
+        }
+    }
+
+    async fn decide(
+        engine: &mut PolicyEngine,
+        process: &ProcessInfo,
+        requested: Access,
+        expected_prompt: Access,
+        choice: UserChoice,
+    ) -> Decision {
+        use crate::prompt::protocol::{
+            AgentRequest, AgentResponse, PROTOCOL_VERSION, PromptOutcome, read_json_line,
+            write_json_line,
+        };
+        let dir = crate::testing::temp_dir("scope");
+        let socket = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        engine.prompter = Arc::new(PromptClient::new(
+            socket,
+            Duration::from_secs(2),
+            rustix::process::geteuid().as_raw(),
+        ));
+        let agent = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request: AgentRequest = read_json_line(&mut stream).await.unwrap();
+            write_json_line(
+                &mut stream,
+                &AgentResponse {
+                    v: PROTOCOL_VERSION,
+                    id: request.id,
+                    outcome: PromptOutcome::Decided(choice),
+                },
+            )
+            .await
+            .unwrap();
+            request.access
+        });
+        let result = engine
+            .evaluate_open(
+                process,
+                Path::new("/f"),
+                requested.covers(Access::Read),
+                requested.covers(Access::Write),
+            )
+            .await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), agent)
+                .await
+                .unwrap()
+                .unwrap(),
+            expected_prompt
+        );
+        result
+    }
+
+    #[tokio::test]
+    async fn remembered_choices_cover_only_the_prompted_directions() {
+        let process = info_for(Path::new("/tool"));
+        let file = Path::new("/f");
+        for requested in [Access::Read, Access::Write, Access::Any] {
+            for choice in [
+                UserChoice::AllowAlways,
+                UserChoice::DenyAlways,
+                UserChoice::AllowSession,
+            ] {
+                let mut eng = engine();
+                let result = decide(&mut eng, &process, requested, requested, choice).await;
+                assert_eq!(result.is_allowed(), choice != UserChoice::DenyAlways);
+                for direction in [Access::Read, Access::Write] {
+                    let covered = requested.covers(direction);
+                    let rule = match choice {
+                        UserChoice::AllowAlways if covered => Some(Action::Allow),
+                        UserChoice::DenyAlways if covered => Some(Action::Deny),
+                        _ => None,
+                    };
+                    assert_eq!(eng.rules.lookup_rule(&process, file, direction), rule);
+                    assert_eq!(
+                        eng.session
+                            .is_session_allowed(&ProcessId::from(&process), file, direction),
+                        covered && choice == UserChoice::AllowSession,
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_open_does_not_promote_or_override_a_process_grant() {
+        let process = info_for(Path::new("/tool"));
+        let file = Path::new("/f");
+        for choice in [UserChoice::AllowAlways, UserChoice::DenyAlways] {
+            let mut eng = engine();
+            eng.session
+                .grant_session(ProcessId::from(&process), file.into(), Access::Read);
+            let decision = decide(&mut eng, &process, Access::Any, Access::Write, choice).await;
+            assert_eq!(decision.is_allowed(), choice == UserChoice::AllowAlways);
+            assert_eq!(eng.rules.managed_rules()[0].entry.access, Access::Write);
+            assert!(
+                eng.evaluate_open(&process, file, true, false)
+                    .await
+                    .is_allowed()
+            );
         }
     }
 
@@ -936,6 +1129,99 @@ mod tests {
                 Some(Action::Deny)
             );
         }
+    }
+
+    #[test]
+    fn prune_rechecks_files_and_leaves_config_and_live_rules_intact() {
+        let dir = crate::testing::temp_dir("prune");
+        let binary = dir.path().join("tool");
+        let script = dir.path().join("script");
+        std::fs::write(&binary, "tool").unwrap();
+        let mut config: Config =
+            toml::from_str("[settings]\n[[watch]]\npath = '/tmp/../f'").unwrap();
+        let declared = entry_for(Path::new("/declared"), RuleAction::Deny);
+        config.rule.push(declared.clone());
+        let store = Arc::new(MemoryRuleStore::new());
+        let manager = RuleManager::new(&config, store.clone()).unwrap();
+        let live = entry_for(&binary, RuleAction::Allow);
+        let mut unwatched = live.clone();
+        unwatched.file = "/retired".into();
+        let missing_binary = entry_for(&dir.path().join("removed"), RuleAction::Deny);
+        let mut missing_script = live.clone();
+        missing_script.script = Some(script.to_str().unwrap().into());
+        manager
+            .import_managed_rules(vec![
+                live.clone(),
+                unwatched,
+                missing_binary,
+                missing_script,
+            ])
+            .unwrap();
+        let stale = manager.review(RuleSelection::Stale).unwrap();
+        assert_eq!(
+            stale.iter().map(|r| r.reason).collect::<Vec<_>>(),
+            [
+                RemovalReason::Unwatched,
+                RemovalReason::MissingBinary,
+                RemovalReason::MissingScript
+            ]
+        );
+        assert_eq!(stale[0].index, 2);
+        std::os::unix::fs::symlink(&script, &script).unwrap();
+        assert!(manager.review(RuleSelection::Stale).is_err());
+        std::fs::remove_file(&script).unwrap();
+        std::fs::write(&script, "restored").unwrap();
+        assert!(
+            manager
+                .remove_reviewed(RuleSelection::Stale, &stale)
+                .is_err()
+        );
+        assert_eq!(store.list().unwrap().len(), 4);
+        let stale = manager.review(RuleSelection::Stale).unwrap();
+        assert_eq!(
+            manager
+                .remove_reviewed(RuleSelection::Stale, &stale)
+                .unwrap(),
+            2
+        );
+        assert!(manager.review(RuleSelection::Stale).unwrap().is_empty());
+        assert_eq!(store.list().unwrap()[0].entry, live);
+        let all = manager.review(RuleSelection::AllLearned).unwrap();
+        assert_eq!(
+            manager
+                .remove_reviewed(RuleSelection::AllLearned, &all)
+                .unwrap(),
+            2
+        );
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(
+            manager.managed_rules(),
+            [ManagedRule {
+                entry: declared,
+                learned_id: None
+            }]
+        );
+    }
+
+    #[test]
+    fn reset_refuses_concurrent_edits_and_new_grants() {
+        let manager = engine().rules;
+        manager
+            .add_managed_rule(entry_for(Path::new("/one"), RuleAction::Allow))
+            .unwrap();
+        let selection = RuleSelection::AllLearned;
+        let before = manager.review(selection).unwrap();
+        let id = before[0].rule.learned_id.unwrap();
+        manager
+            .edit_managed_rule(id, None, Some(Access::Write), RulePinUpdate::Keep)
+            .unwrap();
+        assert!(manager.remove_reviewed(selection, &before).is_err());
+        let after = manager.review(selection).unwrap();
+        manager
+            .add_managed_rule(entry_for(Path::new("/two"), RuleAction::Deny))
+            .unwrap();
+        assert!(manager.remove_reviewed(selection, &after).is_err());
+        assert_eq!(manager.rule_store.list().unwrap().len(), 2);
     }
 
     #[test]

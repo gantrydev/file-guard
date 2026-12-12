@@ -110,6 +110,18 @@ impl ResolvedPath {
         observe_at(self.parent.as_raw_fd(), &self.name)
     }
 
+    pub fn check_existing_credential(&self, uid: u32) -> io::Result<()> {
+        let stat = rustix::fs::statat(&self.parent, &self.name, AtFlags::SYMLINK_NOFOLLOW)?;
+        validate_credential(&stat)?;
+        if stat.st_uid != uid || self.parent_identity()?.uid != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("file and its parent directory must belong to uid {uid}"),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn open_mountpoint(&self, expected: &ObjectIdentity) -> io::Result<OwnedFd> {
         self.verify_parent_binding()?;
         let file = open_at(
@@ -202,17 +214,7 @@ impl ResolvedPath {
         };
 
         let before = stat_fd(file.as_raw_fd())?;
-        validate_regular(&before, true)?;
-        if before.st_size < 0 || before.st_size as usize > MAX_CREDENTIAL_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{} is {} bytes; maximum credential size is {MAX_CREDENTIAL_SIZE}",
-                    self.path.display(),
-                    before.st_size
-                ),
-            ));
-        }
+        validate_credential(&before)?;
         let metadata = restore_metadata(file.as_raw_fd(), &before)?;
         let mut contents = Vec::with_capacity(before.st_size as usize);
         file.read_to_end(&mut contents)?;
@@ -1023,13 +1025,7 @@ fn read_file_at(
     }
     let mut file = File::from(open_at(parent, name, flags, 0)?);
     let before = stat_fd(file.as_raw_fd())?;
-    validate_regular(&before, true)?;
-    if before.st_size < 0 || before.st_size as usize > MAX_CREDENTIAL_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "credential has an invalid size",
-        ));
-    }
+    validate_credential(&before)?;
     let mut contents = Vec::with_capacity(before.st_size as usize);
     file.read_to_end(&mut contents)?;
     let after = stat_fd(file.as_raw_fd())?;
@@ -1077,17 +1073,23 @@ fn observe_at(parent: RawFd, name: &CStr) -> io::Result<Option<ObjectIdentity>> 
     }
 }
 
-fn validate_regular(stat: &Stat, reject_hardlinks: bool) -> io::Result<()> {
+fn validate_credential(stat: &Stat) -> io::Result<()> {
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "credential path is not a regular file",
         ));
     }
-    if reject_hardlinks && stat.st_nlink != 1 {
+    if stat.st_nlink != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "credential file has hard-link aliases; refusing to guard it",
+        ));
+    }
+    if stat.st_size < 0 || stat.st_size as usize > MAX_CREDENTIAL_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("credential exceeds {MAX_CREDENTIAL_SIZE} bytes"),
         ));
     }
     Ok(())

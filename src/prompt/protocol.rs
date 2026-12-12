@@ -130,7 +130,7 @@ impl AgentRequest {
             "{} (pid {}) wants to {} {}",
             self.process.binary_name,
             self.process.pid,
-            self.access.verb().to_uppercase(),
+            self.access.label().to_uppercase(),
             self.file,
         );
         match &self.process.script {
